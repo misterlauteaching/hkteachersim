@@ -17,6 +17,9 @@
         -webkit-user-select: none;
       }
       button:disabled { opacity: 0.45; cursor: not-allowed !important; }
+      @media (max-width: 820px) {
+        .app-grid { grid-template-columns: minmax(0, 1fr) !important; overflow-y: auto !important; }
+      }
     </style>
   </head>
   <body>
