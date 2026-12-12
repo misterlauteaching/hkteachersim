@@ -1,10 +1,14 @@
-// High-Definition 2.5D Sprite-Layered Campus & Classroom Viewport
-// - Properly proportioned character heights (percentage of viewport height) matching chairs, desks & doors
-// - All 18 classrooms (1A..6C) accessible from their respective floor corridors
-// - Distinct HD backgrounds for Staffroom, G/F, 1/F, 2/F, 3/F Corridors, School Office, Principal's Office, and 18 Classrooms
+// Campus & classroom viewport — Phase 1: 2/F map sample.
+//
+// Movement feel is unchanged (WASD/arrows, bottom-left virtual keypad,
+// click/tap-to-move with pathfinding). What changed is dimensions:
+// the stage is a true 16:9 box, backgrounds use objectFit:'contain'
+// (never squashed), and all positions come from data-driven room
+// definitions in rooms.ts measured against the art (16x9 tile grid).
+// Labels appear on approach/hover and clicking one walks you there
+// first — no label-teleport, no free quick-jump.
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { getFloorForClass } from '../data/schoolData';
 import {
   ClassCode,
   ClassroomIncident,
@@ -12,6 +16,18 @@ import {
   RoomId,
   StudentProfile,
 } from '../types/game';
+import {
+  CLASSROOM_DESKS,
+  Facing,
+  GRID_COLS,
+  GRID_ROWS,
+  Hotspot,
+  SpawnPoint,
+  TilePoint,
+  findPath,
+  getRoomDef,
+  isBlocked,
+} from './rooms';
 
 interface Props {
   room: RoomId;
@@ -23,65 +39,23 @@ interface Props {
   incidents: ClassroomIncident[];
   playerPosture: 'UPRIGHT' | 'SLOUCH' | 'EXHAUSTED';
   dangerVignette: boolean;
-  onEnterRoom: (target: RoomId) => void;
+  /** Where to place the player on entering this room (paired door spawn). */
+  spawn: (SpawnPoint & { nonce: number }) | null;
+  /** True while a modal/scene is open: keyboard movement is disabled. */
+  inputLocked: boolean;
+  /** Timetable navigation help text, e.g. next lesson room. */
+  nextLessonLabel: string | null;
+  onEnterRoom: (target: RoomId, spawn: SpawnPoint, costMinutes: number) => void;
   onSelectIncident: (inc: ClassroomIncident) => void;
   onOpenDeskTasks: () => void;
   onQuickSnackOrCoffee: (kind: 'COFFEE' | 'SNACK') => void;
   onShowToast: (msg: string) => void;
+  /** Movement costs clock time: called with tiles walked. */
+  onMoveTiles: (tiles: number) => void;
 }
 
-const GRID_COLS = 14;
-const GRID_ROWS = 9;
-
-interface GridNode {
-  x: number;
-  y: number;
-}
-
-interface InteractiveHotspot {
-  id: string;
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  labelZh: string;
-  accent?: string;
-  onTrigger: () => void;
-}
-
-function findGridPath(start: GridNode, goal: GridNode, blocked: Set<string>): GridNode[] {
-  const key = (x: number, y: number) => `${x},${y}`;
-  if (start.x === goal.x && start.y === goal.y) return [];
-
-  const queue: GridNode[][] = [[start]];
-  const visited = new Set<string>([key(start.x, start.y)]);
-  const dirs = [
-    { dx: 0, dy: -1 },
-    { dx: 0, dy: 1 },
-    { dx: -1, dy: 0 },
-    { dx: 1, dy: 0 },
-  ];
-
-  while (queue.length > 0) {
-    const path = queue.shift()!;
-    const curr = path[path.length - 1];
-
-    for (const d of dirs) {
-      const nx = curr.x + d.dx;
-      const ny = curr.y + d.dy;
-      if (nx < 0 || nx >= GRID_COLS || ny < 0 || ny >= GRID_ROWS) continue;
-      const k = key(nx, ny);
-      if (visited.has(k)) continue;
-      if (blocked.has(k) && !(nx === goal.x && ny === goal.y)) continue;
-
-      const nextPath = [...path, { x: nx, y: ny }];
-      if (nx === goal.x && ny === goal.y) return nextPath.slice(1);
-      visited.add(k);
-      queue.push(nextPath);
-    }
-  }
-  return [];
-}
+const STEP = 0.5; // tiles per key press / path step
+const STEP_MS = 130;
 
 export const HDCampusViewport: React.FC<Props> = ({
   room,
@@ -93,367 +67,134 @@ export const HDCampusViewport: React.FC<Props> = ({
   incidents,
   playerPosture,
   dangerVignette,
+  spawn,
+  inputLocked,
+  nextLessonLabel,
   onEnterRoom,
   onSelectIncident,
   onOpenDeskTasks,
   onQuickSnackOrCoffee,
   onShowToast,
+  onMoveTiles,
 }) => {
+  const def = useMemo(
+    () => getRoomDef(room, pastorClass, teachClass),
+    [room, pastorClass, teachClass]
+  );
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const [playerPos, setPlayerPos] = useState<GridNode>({ x: 6, y: 6 });
-  const [facing, setFacing] = useState<'UP' | 'DOWN' | 'LEFT' | 'RIGHT'>('UP');
-  const [walkFrame, setWalkFrame] = useState<number>(0);
-  const [autoPath, setAutoPath] = useState<GridNode[]>([]);
+  const [playerPos, setPlayerPos] = useState<TilePoint>(def.defaultSpawn);
+  const [facing, setFacing] = useState<Facing>(def.defaultSpawn.facing);
+  const [walkFrame, setWalkFrame] = useState(0);
+  const [autoPath, setAutoPath] = useState<TilePoint[]>([]);
   const [pendingAction, setPendingAction] = useState<(() => void) | null>(null);
-  const [targetMarker, setTargetMarker] = useState<GridNode | null>(null);
+  const [targetMarker, setTargetMarker] = useState<TilePoint | null>(null);
+  const [hoverHotspotId, setHoverHotspotId] = useState<string | null>(null);
 
+  // Paired door spawns: arrive outside the door you came through.
   useEffect(() => {
+    const s = spawn ?? def.defaultSpawn;
+    setPlayerPos({ x: s.x, y: s.y });
+    setFacing(s.facing);
     setAutoPath([]);
     setPendingAction(null);
     setTargetMarker(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [room, spawn?.nonce]);
 
-    if (room === 'STAFFROOM') {
-      setPlayerPos({ x: 6, y: 6 });
-      setFacing('UP');
-    } else if (room.startsWith('CLASS_')) {
-      setPlayerPos({ x: 11, y: 5 });
-      setFacing('UP');
-    } else if (room === 'CORRIDOR_2F') {
-      setPlayerPos({ x: 3, y: 5 });
-      setFacing('RIGHT');
-    } else if (room === 'CORRIDOR_1F') {
-      setPlayerPos({ x: 6, y: 5 });
-      setFacing('UP');
-    } else if (room === 'CORRIDOR_3F') {
-      setPlayerPos({ x: 6, y: 6 });
-      setFacing('UP');
-    } else {
-      setPlayerPos({ x: 6, y: 6 });
-      setFacing('UP');
-    }
-  }, [room]);
+  const activeClassCode = room.startsWith('CLASS_')
+    ? (room.replace('CLASS_', '') as ClassCode)
+    : null;
+  const isMyAssignedClass =
+    activeClassCode === pastorClass || activeClassCode === teachClass;
+  const isSampleClassroom = Boolean(def.sample && activeClassCode);
 
-  const blockedTiles = useMemo(() => {
-    const set = new Set<string>();
-    if (room === 'STAFFROOM') {
-      set.add('6,4');
-      set.add('7,4');
-      for (const gx of [3, 4, 9, 10]) {
-        for (const gy of [2, 6]) {
-          set.add(`${gx},${gy}`);
-        }
-      }
-    } else if (room === 'PRINCIPAL_OFFICE') {
-      set.add('4,3');
-      set.add('5,3');
-      set.add('8,3');
-      set.add('9,3');
-    } else if (room.startsWith('CLASS_')) {
-      set.add('3,2');
-      set.add('4,2');
-    }
-    return set;
-  }, [room]);
+  // Students sit at the art's desks. Template classroom: 4x4 desks,
+  // row-major; legacy classrooms keep the old 3 rows x 5 cols seating.
+  const seatedStudents = useMemo(() => {
+    if (!activeClassCode) return [];
+    const existing = students.filter((s) => s.className === activeClassCode);
+    const roster: StudentProfile[] =
+      existing.length > 0
+        ? existing
+        : Array.from({ length: 15 }, (_, i) => ({
+            id: `guest_${activeClassCode}_${i}`,
+            nameZh: `${activeClassCode}同學`,
+            gender: i % 2 === 0 ? ('MALE' as const) : ('FEMALE' as const),
+            className: activeClassCode,
+            seatRow: Math.floor(i / 5),
+            seatCol: i % 5,
+            rapport: 0,
+            lastInteractedDay: 0,
+            missingHomeworkIds: [],
+            detentionScheduled: false,
+            rememberedEvents: [],
+          }));
+    return roster.map((stu, i) => {
+      const at: TilePoint = isSampleClassroom
+        ? CLASSROOM_DESKS[i % CLASSROOM_DESKS.length]
+        : { x: 3.4 + stu.seatCol * 2.3, y: 3.7 + stu.seatRow * 1.85 };
+      return { stu, at };
+    });
+  }, [activeClassCode, students, isSampleClassroom]);
 
-  const makeClassHotspot = useCallback(
-    (cls: ClassCode, x: number, y: number): InteractiveHotspot => {
-      const isMine = cls === pastorClass || cls === teachClass;
-      const badge = cls === pastorClass ? ' (班主任)' : cls === teachClass ? ' (任教)' : '';
-      return {
-        id: `enter_${cls}`,
-        x,
-        y,
-        w: 1,
-        h: 1,
-        labelZh: `${cls}${badge}`,
-        accent: isMine ? '#34d399' : '#94a3b8',
-        onTrigger: () => onEnterRoom(`CLASS_${cls}`),
-      };
-    },
-    [pastorClass, teachClass, onEnterRoom]
+  const npcCircles = useMemo(
+    () => [
+      ...def.npcs.map((n) => ({ at: n.at, radius: 0.2 })),
+      ...seatedStudents.map((s) => ({ at: s.at, radius: 0.35 })),
+    ],
+    [def.npcs, seatedStudents]
   );
 
-  const hotspots: InteractiveHotspot[] = useMemo(() => {
-    if (room === 'STAFFROOM') {
-      return [
-        {
-          id: 'player_desk',
-          x: 6,
-          y: 4,
-          w: 2,
-          h: 1,
-          labelZh: '你的中央辦公桌 [互動 / 點擊]',
-          accent: '#2dd4bf',
-          onTrigger: () => onOpenDeskTasks(),
-        },
-        {
-          id: 'snack_bar',
-          x: 1,
-          y: 3,
-          w: 1,
-          h: 2,
-          labelZh: '茶水間・零食飲品吧',
-          accent: '#f59e0b',
-          onTrigger: () => onQuickSnackOrCoffee('COFFEE'),
-        },
-        {
-          id: 'staffroom_exit_door',
-          x: 12,
-          y: 4,
-          w: 1,
-          h: 2,
-          labelZh: '右門出口 → 2/F 走廊',
-          accent: '#38bdf8',
-          onTrigger: () => onEnterRoom('CORRIDOR_2F'),
-        },
-      ];
-    }
+  const runHotspot = useCallback(
+    (hs: Hotspot) => {
+      const a = hs.action;
+      if (a.kind === 'enter') onEnterRoom(a.target, a.spawn, a.costMinutes);
+      else if (a.kind === 'desk') onOpenDeskTasks();
+      else if (a.kind === 'coffee') onQuickSnackOrCoffee('COFFEE');
+      else if (a.kind === 'snack') onQuickSnackOrCoffee('SNACK');
+      else onShowToast(a.message);
+    },
+    [onEnterRoom, onOpenDeskTasks, onQuickSnackOrCoffee, onShowToast]
+  );
 
-    if (room === 'CORRIDOR_2F') {
-      return [
-        {
-          id: 'door_staffroom',
-          x: 1,
-          y: 4,
-          w: 2,
-          h: 1,
-          labelZh: '← 左翼：2/F 教員室',
-          accent: '#2dd4bf',
-          onTrigger: () => onEnterRoom('STAFFROOM'),
-        },
-        {
-          id: 'stairs_2f_down',
-          x: 4,
-          y: 3,
-          w: 2,
-          h: 1,
-          labelZh: '↓ 中央樓梯：落 1/F',
-          accent: '#fbbf24',
-          onTrigger: () => onEnterRoom('CORRIDOR_1F'),
-        },
-        {
-          id: 'stairs_2f_up',
-          x: 4,
-          y: 2,
-          w: 2,
-          h: 1,
-          labelZh: '↑ 中央樓梯：上 3/F',
-          accent: '#c084fc',
-          onTrigger: () => onEnterRoom('CORRIDOR_3F'),
-        },
-        // 6 opposing classrooms on 2/F East (3A-3C top row, 4A-4C bottom row)
-        makeClassHotspot('3A', 8, 3),
-        makeClassHotspot('3B', 10, 3),
-        makeClassHotspot('3C', 12, 3),
-        makeClassHotspot('4A', 8, 6),
-        makeClassHotspot('4B', 10, 6),
-        makeClassHotspot('4C', 12, 6),
-      ];
-    }
-
-    if (room === 'CORRIDOR_1F') {
-      return [
-        {
-          id: 'north_general_office',
-          x: 3,
-          y: 2,
-          w: 2,
-          h: 1,
-          labelZh: '↑ 北翼：校務處',
-          accent: '#38bdf8',
-          onTrigger: () => onEnterRoom('SCHOOL_OFFICE'),
-        },
-        {
-          id: 'north_principal_office',
-          x: 5,
-          y: 2,
-          w: 2,
-          h: 1,
-          labelZh: '↑ 北翼：校長及副校長室',
-          accent: '#f472b6',
-          onTrigger: () => onEnterRoom('PRINCIPAL_OFFICE'),
-        },
-        {
-          id: 'south_stairs_down',
-          x: 4,
-          y: 7,
-          w: 2,
-          h: 1,
-          labelZh: '↓ 南翼樓梯：落 G/F',
-          accent: '#fbbf24',
-          onTrigger: () => onEnterRoom('GROUND_FLOOR'),
-        },
-        {
-          id: 'south_stairs_up',
-          x: 6,
-          y: 7,
-          w: 2,
-          h: 1,
-          labelZh: '↑ 南翼樓梯：上 2/F',
-          accent: '#2dd4bf',
-          onTrigger: () => onEnterRoom('CORRIDOR_2F'),
-        },
-        // 6 opposing classrooms on 1/F East (1A-1C top row, 2A-2C bottom row)
-        makeClassHotspot('1A', 9, 3),
-        makeClassHotspot('1B', 11, 3),
-        makeClassHotspot('1C', 13, 3),
-        makeClassHotspot('2A', 9, 6),
-        makeClassHotspot('2B', 11, 6),
-        makeClassHotspot('2C', 13, 6),
-      ];
-    }
-
-    if (room === 'CORRIDOR_3F') {
-      return [
-        {
-          id: 'stairs_3f_down',
-          x: 10,
-          y: 2,
-          w: 2,
-          h: 1,
-          labelZh: '↓ 3/F 樓梯（只落 2/F）',
-          accent: '#2dd4bf',
-          onTrigger: () => onEnterRoom('CORRIDOR_2F'),
-        },
-        // 6 opposing classrooms on 3/F (5A-5C top row, 6A-6C bottom row)
-        makeClassHotspot('5A', 3, 3),
-        makeClassHotspot('5B', 5, 3),
-        makeClassHotspot('5C', 7, 3),
-        makeClassHotspot('6A', 3, 6),
-        makeClassHotspot('6B', 5, 6),
-        makeClassHotspot('6C', 7, 6),
-      ];
-    }
-
-    if (room === 'SCHOOL_OFFICE') {
-      return [
-        {
-          id: 'back_to_1f_so',
-          x: 6,
-          y: 7,
-          w: 2,
-          h: 1,
-          labelZh: '↓ 返回 1/F 三岔走廊',
-          accent: '#93c5fd',
-          onTrigger: () => onEnterRoom('CORRIDOR_1F'),
-        },
-        {
-          id: 'so_counter',
-          x: 5,
-          y: 5,
-          w: 2,
-          h: 1,
-          labelZh: '校務處接待櫃檯',
-          accent: '#38bdf8',
-          onTrigger: () => onShowToast('校務處書記：「老師你好，今日通告及點名簿已處理妥當。」'),
-        },
-      ];
-    }
-
-    if (room === 'PRINCIPAL_OFFICE') {
-      return [
-        {
-          id: 'back_to_1f_po',
-          x: 6,
-          y: 7,
-          w: 2,
-          h: 1,
-          labelZh: '↓ 返回 1/F 三岔走廊',
-          accent: '#93c5fd',
-          onTrigger: () => onEnterRoom('CORRIDOR_1F'),
-        },
-        {
-          id: 'principal_desk',
-          x: 4,
-          y: 3,
-          w: 2,
-          h: 1,
-          labelZh: '校長辦公桌',
-          accent: '#fbbf24',
-          onTrigger: () => onShowToast('校長室：校長正在審閱校務發展計劃。'),
-        },
-        {
-          id: 'vp_desk',
-          x: 8,
-          y: 3,
-          w: 2,
-          h: 1,
-          labelZh: '周副校長辦公桌 (查簿/教務)',
-          accent: '#38bdf8',
-          onTrigger: () => onShowToast('周副校長：「記得 keep 好全學年英文功課欠交與跟進紀錄，六月查簿會睇。」'),
-        },
-      ];
-    }
-
-    if (room === 'GROUND_FLOOR') {
-      return [
-        {
-          id: 'gf_stairs_up',
-          x: 6,
-          y: 3,
-          w: 2,
-          h: 1,
-          labelZh: '↑ G/F 中央樓梯（只上 1/F）',
-          accent: '#fbbf24',
-          onTrigger: () => onEnterRoom('CORRIDOR_1F'),
-        },
-        {
-          id: 'gf_canteen',
-          x: 10,
-          y: 5,
-          w: 2,
-          h: 1,
-          labelZh: 'G/F 學校飯堂／小食部',
-          accent: '#f59e0b',
-          onTrigger: () => onQuickSnackOrCoffee('SNACK'),
-        },
-      ];
-    }
-
-    // CLASS_1A .. CLASS_6C: Door is ALWAYS on the right-hand side!
-    const activeCls = room.replace('CLASS_', '') as ClassCode;
-    const returnCorridor = getFloorForClass(activeCls);
-    return [
-      {
-        id: 'classroom_right_door',
-        x: 12,
-        y: 4,
-        w: 1,
-        h: 2,
-        labelZh: `右門 → 離開 ${activeCls}`,
-        accent: '#38bdf8',
-        onTrigger: () => onEnterRoom(returnCorridor),
-      },
-    ];
-  }, [
-    room,
-    makeClassHotspot,
-    onOpenDeskTasks,
-    onQuickSnackOrCoffee,
-    onEnterRoom,
-    onShowToast,
-  ]);
+  const walkTo = useCallback(
+    (goal: TilePoint, then?: () => void) => {
+      if (Math.hypot(playerPos.x - goal.x, playerPos.y - goal.y) <= 0.75) {
+        then?.();
+        return;
+      }
+      const path = findPath(def, playerPos, goal, npcCircles);
+      if (path.length === 0) {
+        onShowToast('嗰度行唔到過去，試下行近啲再按互動制。');
+        return;
+      }
+      setTargetMarker(goal);
+      setAutoPath(path);
+      setPendingAction(then ? () => then : null);
+    },
+    [def, playerPos, npcCircles, onShowToast]
+  );
 
   const stepManual = useCallback(
     (dx: number, dy: number) => {
+      if (inputLocked) return;
       setAutoPath([]);
       setPendingAction(null);
       setTargetMarker(null);
-
       if (dx < 0) setFacing('LEFT');
       else if (dx > 0) setFacing('RIGHT');
       else if (dy < 0) setFacing('UP');
       else if (dy > 0) setFacing('DOWN');
-
       setPlayerPos((prev) => {
-        const nx = Math.max(0, Math.min(GRID_COLS - 1, prev.x + dx));
-        const ny = Math.max(1, Math.min(GRID_ROWS - 1, prev.y + dy));
-        if (blockedTiles.has(`${nx},${ny}`)) return prev;
+        const nx = prev.x + dx * STEP;
+        const ny = prev.y + dy * STEP;
+        if (isBlocked(def, nx, ny, npcCircles)) return prev;
+        onMoveTiles(STEP);
         return { x: nx, y: ny };
       });
       setWalkFrame((f) => (f + 1) % 2);
     },
-    [blockedTiles]
+    [def, npcCircles, inputLocked, onMoveTiles]
   );
 
   useEffect(() => {
@@ -465,15 +206,12 @@ export const HDCampusViewport: React.FC<Props> = ({
         setPlayerPos((curr) => {
           const dx = nextStep.x - curr.x;
           const dy = nextStep.y - curr.y;
-          if (Math.abs(dx) > Math.abs(dy)) {
-            setFacing(dx > 0 ? 'RIGHT' : 'LEFT');
-          } else if (dy !== 0) {
-            setFacing(dy > 0 ? 'DOWN' : 'UP');
-          }
+          if (Math.abs(dx) > Math.abs(dy)) setFacing(dx > 0 ? 'RIGHT' : 'LEFT');
+          else if (dy !== 0) setFacing(dy > 0 ? 'DOWN' : 'UP');
+          onMoveTiles(Math.hypot(dx, dy));
           return nextStep;
         });
         setWalkFrame((f) => (f + 1) % 2);
-
         if (rest.length === 0) {
           setTargetMarker(null);
           if (pendingAction) {
@@ -484,37 +222,51 @@ export const HDCampusViewport: React.FC<Props> = ({
         }
         return rest;
       });
-    }, 150);
+    }, STEP_MS);
     return () => clearInterval(timer);
-  }, [autoPath, pendingAction]);
+  }, [autoPath, pendingAction, onMoveTiles]);
 
   const triggerNearbyInteraction = useCallback(() => {
-    for (const hs of hotspots) {
-      const cx = hs.x + (hs.w - 1) / 2;
-      const cy = hs.y + (hs.h - 1) / 2;
-      if (Math.hypot(playerPos.x - cx, playerPos.y - cy) <= 1.9) {
-        hs.onTrigger();
-        return;
+    if (inputLocked) return;
+    let best: Hotspot | null = null;
+    let bestDist = Infinity;
+    for (const hs of def.hotspots) {
+      const d = Math.hypot(playerPos.x - hs.approach.x, playerPos.y - hs.approach.y);
+      if (d < bestDist) {
+        bestDist = d;
+        best = hs;
       }
     }
-
-    if (room.startsWith('CLASS_')) {
-      for (const inc of incidents) {
-        if (inc.resolved) continue;
-        const sx = 2 + inc.seatCol * 2;
-        const sy = 3 + inc.seatRow * 2;
-        if (Math.hypot(playerPos.x - sx, playerPos.y - sy) <= 2.2) {
+    if (best && bestDist <= 1.6) {
+      runHotspot(best);
+      return;
+    }
+    if (activeClassCode && isMyAssignedClass) {
+      for (const { stu, at } of seatedStudents) {
+        const inc = incidents.find((i) => !i.resolved && i.studentId === stu.id);
+        if (inc && Math.hypot(playerPos.x - at.x, playerPos.y - at.y) <= 1.9) {
           onSelectIncident(inc);
           return;
         }
       }
     }
-
-    onShowToast('附近暫無可互動物件，行近辦公桌、課室門或有「!」的學生再按互動鍵。');
-  }, [hotspots, playerPos, room, incidents, onSelectIncident, onShowToast]);
+    onShowToast('附近暫無可互動物件，行近辦公桌、課室門或有「!」的學生再按互動制。');
+  }, [
+    def.hotspots,
+    playerPos,
+    activeClassCode,
+    isMyAssignedClass,
+    seatedStudents,
+    incidents,
+    inputLocked,
+    runHotspot,
+    onSelectIncident,
+    onShowToast,
+  ]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (inputLocked) return;
       if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) {
         e.preventDefault();
       }
@@ -528,134 +280,38 @@ export const HDCampusViewport: React.FC<Props> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [stepManual, triggerNearbyInteraction]);
+  }, [stepManual, triggerNearbyInteraction, inputLocked]);
 
   const handleSceneClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!containerRef.current) return;
+    if (inputLocked || !containerRef.current) return;
     const rect = containerRef.current.getBoundingClientRect();
-    const relX = (e.clientX - rect.left) / rect.width;
-    const relY = (e.clientY - rect.top) / rect.height;
+    const gx = ((e.clientX - rect.left) / rect.width) * GRID_COLS;
+    const gy = ((e.clientY - rect.top) / rect.height) * GRID_ROWS;
 
-    const gx = Math.max(0, Math.min(GRID_COLS - 1, Math.floor(relX * GRID_COLS)));
-    const gy = Math.max(1, Math.min(GRID_ROWS - 1, Math.floor(relY * GRID_ROWS)));
-
-    const hitHotspot = hotspots.find(
-      (h) => gx >= h.x && gx < h.x + h.w && gy >= h.y && gy < h.y + h.h
+    // Clicking a door/desk walks you to its approach point first, then
+    // triggers. Nothing teleports.
+    const hit = def.hotspots.find(
+      (h) => Math.hypot(gx - h.at.x, gy - h.at.y) <= 0.9
     );
-
-    if (hitHotspot) {
-      const candidates: GridNode[] = [
-        { x: hitHotspot.x, y: hitHotspot.y + 1 },
-        { x: hitHotspot.x, y: hitHotspot.y - 1 },
-        { x: hitHotspot.x - 1, y: hitHotspot.y },
-        { x: hitHotspot.x + hitHotspot.w, y: hitHotspot.y },
-      ].filter(
-        (c) =>
-          c.x >= 0 &&
-          c.x < GRID_COLS &&
-          c.y >= 1 &&
-          c.y < GRID_ROWS &&
-          !blockedTiles.has(`${c.x},${c.y}`)
-      );
-
-      const dest = candidates[0] ?? { x: gx, y: gy };
-      if (Math.hypot(playerPos.x - dest.x, playerPos.y - dest.y) <= 1.3) {
-        hitHotspot.onTrigger();
-        return;
-      }
-      const path = findGridPath(playerPos, dest, blockedTiles);
-      setTargetMarker(dest);
-      setAutoPath(path);
-      setPendingAction(() => hitHotspot.onTrigger);
+    if (hit) {
+      walkTo(hit.approach, () => runHotspot(hit));
       return;
     }
-
-    const path = findGridPath(playerPos, { x: gx, y: gy }, blockedTiles);
-    setTargetMarker({ x: gx, y: gy });
-    setAutoPath(path);
-    setPendingAction(null);
+    walkTo({ x: gx, y: gy });
   };
 
-  const activeClassCode = room.startsWith('CLASS_') ? (room.replace('CLASS_', '') as ClassCode) : null;
-  const isMyAssignedClass = activeClassCode === pastorClass || activeClassCode === teachClass;
+  const pctX = (x: number) => `${(x / GRID_COLS) * 100}%`;
+  const pctY = (y: number) => `${(y / GRID_ROWS) * 100}%`;
 
-  const bgUrl = useMemo(() => {
-    if (room === 'STAFFROOM') return './assets/backgrounds/staffroom.png';
-    if (room === 'CORRIDOR_1F') return './assets/backgrounds/corridor_1f.png';
-    if (room === 'CORRIDOR_2F') return './assets/backgrounds/corridor_2f.png';
-    if (room === 'CORRIDOR_3F') return './assets/backgrounds/corridor_3f.png';
-    if (room === 'SCHOOL_OFFICE') return './assets/backgrounds/school_office.png';
-    if (room === 'PRINCIPAL_OFFICE') return './assets/backgrounds/principal_office.png';
-    if (room === 'GROUND_FLOOR') return './assets/backgrounds/corridor_gf.png';
-    if (activeClassCode) return `./assets/backgrounds/classrooms/${activeClassCode}.png`;
-    return './assets/backgrounds/classroom.png';
-  }, [room, activeClassCode]);
-
-  // Responsive percentage-based character sizing so characters always match the room's furniture/chairs at any screen size!
-  const depthScale = 0.88 + (playerPos.y / GRID_ROWS) * 0.25;
-  const baseHeightPct = room.startsWith('CLASS_') ? 21 : 19;
-  const playerHeightPct = (baseHeightPct * depthScale).toFixed(1);
-
+  // Sprite scale: ~1.8 tiles tall, slight depth scaling towards the viewer.
+  const depthScale = 0.92 + (playerPos.y / GRID_ROWS) * 0.16;
+  const playerHeightPct = 20 * depthScale;
   const isBackFacing = facing === 'UP';
   const frameNum = walkFrame === 0 ? 1 : 2;
   const playerSpriteSrc =
     playerGender === 'MALE'
-      ? isBackFacing
-        ? `./assets/sprites/player_male_back_${frameNum}.png`
-        : `./assets/sprites/player_male_front_${frameNum}.png`
-      : isBackFacing
-      ? `./assets/sprites/player_female_back_${frameNum}.png`
-      : `./assets/sprites/player_female_front_${frameNum}.png`;
-
-  const flipPlayerHorizontal = facing === 'LEFT';
-
-  // Generate display students for any of the 18 classrooms (real roster for assigned classes, generic classmates for other 16 rooms)
-  const displayStudents = useMemo(() => {
-    if (!activeClassCode) return [];
-    const existing = students.filter((s) => s.className === activeClassCode);
-    if (existing.length > 0) return existing;
-
-    const filler: StudentProfile[] = [];
-    for (let i = 0; i < 15; i++) {
-      filler.push({
-        id: `guest_${activeClassCode}_${i}`,
-        nameZh: `${activeClassCode}同學`,
-        gender: i % 2 === 0 ? 'MALE' : 'FEMALE',
-        className: activeClassCode,
-        seatRow: Math.floor(i / 5),
-        seatCol: i % 5,
-        rapport: 0,
-        lastInteractedDay: 0,
-        missingHomeworkIds: [],
-        detentionScheduled: false,
-        rememberedEvents: [],
-      });
-    }
-    return filler;
-  }, [activeClassCode, students]);
-
-  const floorBanner =
-    room === 'STAFFROOM'
-      ? '2/F 左翼・教員室 (中央辦公桌｜左茶水零食吧｜右書櫃及出口)'
-      : room === 'CORRIDOR_2F'
-      ? '2/F 走廊 (左：教員室｜中：上下樓梯｜右：3A–3C / 4A–4C 對門課室)'
-      : room === 'CORRIDOR_1F'
-      ? '1/F 三岔走廊 (北：校務處及校長室｜東：1A–1C / 2A–2C 對門課室｜南：上下樓梯)'
-      : room === 'CORRIDOR_3F'
-      ? '3/F 頂層走廊 (5A–5C / 6A–6C 對門課室｜樓梯只落 2/F)'
-      : room === 'SCHOOL_OFFICE'
-      ? '1/F 北翼・校務處 (General Office)'
-      : room === 'PRINCIPAL_OFFICE'
-      ? '1/F 北翼・校長及副校長室 (雙辦公桌格局)'
-      : room === 'GROUND_FLOOR'
-      ? 'G/F 地下・操場及飯堂（中央樓梯只上 1/F）'
-      : `${activeClassCode} 課室${
-          activeClassCode === pastorClass
-            ? '（你的班主任兼任教班）'
-            : activeClassCode === teachClass
-            ? '（你的任教班）'
-            : '（其他班別課室）'
-        }`;
+      ? `./assets/sprites/player_male_${isBackFacing ? 'back' : 'front'}_${frameNum}.png`
+      : `./assets/sprites/player_female_${isBackFacing ? 'back' : 'front'}_${frameNum}.png`;
 
   return (
     <div
@@ -667,6 +323,7 @@ export const HDCampusViewport: React.FC<Props> = ({
         overflow: 'hidden',
         display: 'flex',
         flexDirection: 'column',
+        flexShrink: 0,
       }}
     >
       <div
@@ -679,58 +336,112 @@ export const HDCampusViewport: React.FC<Props> = ({
           alignItems: 'center',
           gap: 8,
           zIndex: 10,
+          flexWrap: 'wrap',
         }}
       >
-        <div style={{ fontWeight: 700, fontSize: 13, color: '#2dd4bf' }}>{floorBanner}</div>
+        <div style={{ fontWeight: 700, fontSize: 13, color: '#2dd4bf' }}>{def.bannerZh}</div>
         <div style={{ fontSize: 11, color: '#94a3b8' }}>
-          點擊地面或課室門移動｜WASD / 左下角方向鍵
+          {nextLessonLabel ? `${nextLessonLabel}｜` : ''}點擊地面或門移動｜WASD / 左下角方向鍵
         </div>
       </div>
 
-      {/* Properly scaled 16:9 viewport container (objectFit: contain so full room is visible without zoom-cropping) */}
+      {/* True 16:9 stage: width capped by height so art is never squashed. */}
       <div
         ref={containerRef}
         onClick={handleSceneClick}
         style={{
           position: 'relative',
-          width: '100%',
+          width: 'min(100%, calc(58vh * 16 / 9))',
           aspectRatio: '16 / 9',
-          maxHeight: '58vh',
           margin: '0 auto',
+          flexShrink: 0,
           cursor: 'pointer',
           overflow: 'hidden',
           background: '#090d16',
         }}
       >
         <img
-          src={bgUrl}
+          src={def.background}
           alt={room}
           draggable={false}
           style={{
             width: '100%',
             height: '100%',
-            objectFit: 'fill',
+            objectFit: 'contain',
             display: 'block',
           }}
         />
 
-        {/* Interactive Hotspot Markers */}
-        {hotspots.map((hs) => {
-          const leftPct = ((hs.x + hs.w / 2) / GRID_COLS) * 100;
-          const topPct = ((hs.y + hs.h / 2) / GRID_ROWS) * 100;
+        {/* Class sign overlay (template classroom: one background, sign in code) */}
+        {def.classSignAt && activeClassCode && (
+          <div
+            style={{
+              position: 'absolute',
+              left: pctX(def.classSignAt.x),
+              top: pctY(def.classSignAt.y),
+              transform: 'translate(-50%, -50%)',
+              background: '#164e63',
+              border: '2px solid #67e8f9',
+              color: '#ecfeff',
+              padding: '2px 10px',
+              borderRadius: 6,
+              fontSize: 14,
+              fontWeight: 900,
+              letterSpacing: 1,
+              zIndex: 7,
+              pointerEvents: 'none',
+            }}
+          >
+            {activeClassCode}
+          </div>
+        )}
+
+        {/* Door sign plaques: always visible, they are signage in the art */}
+        {def.hotspots
+          .filter((hs) => hs.sign)
+          .map((hs) => (
+            <div
+              key={`sign_${hs.id}`}
+              style={{
+                position: 'absolute',
+                left: pctX(hs.at.x),
+                top: pctY(hs.at.y - 0.55),
+                transform: 'translate(-50%, -50%)',
+                background: 'rgba(22, 78, 99, 0.92)',
+                border: '1px solid #67e8f9',
+                color: '#ecfeff',
+                padding: '0px 6px',
+                borderRadius: 4,
+                fontSize: 11,
+                fontWeight: 800,
+                zIndex: 7,
+                pointerEvents: 'none',
+              }}
+            >
+              {hs.sign}
+            </div>
+          ))}
+
+        {/* Hotspot labels: on approach or hover only. Click walks, then acts. */}
+        {def.hotspots.map((hs) => {
+          const near =
+            Math.hypot(playerPos.x - hs.approach.x, playerPos.y - hs.approach.y) <= 2.4;
+          if (!near && hoverHotspotId !== hs.id) return null;
           return (
             <div
               key={hs.id}
+              onMouseEnter={() => setHoverHotspotId(hs.id)}
+              onMouseLeave={() => setHoverHotspotId(null)}
               onClick={(e) => {
                 e.stopPropagation();
-                hs.onTrigger();
+                walkTo(hs.approach, () => runHotspot(hs));
               }}
               style={{
                 position: 'absolute',
-                left: `${leftPct}%`,
-                top: `${topPct}%`,
-                transform: 'translate(-50%, -50%)',
-                background: 'rgba(15, 23, 42, 0.86)',
+                left: pctX(Math.min(14.1, Math.max(1.9, hs.at.x))),
+                top: pctY(hs.at.y),
+                transform: 'translate(-50%, -130%)',
+                background: 'rgba(15, 23, 42, 0.88)',
                 border: `1.5px solid ${hs.accent ?? '#2dd4bf'}`,
                 color: '#f8fafc',
                 padding: '2px 7px',
@@ -739,7 +450,7 @@ export const HDCampusViewport: React.FC<Props> = ({
                 fontWeight: 700,
                 whiteSpace: 'nowrap',
                 boxShadow: '0 2px 6px rgba(0,0,0,0.55)',
-                zIndex: 8,
+                zIndex: 20,
               }}
             >
               {hs.labelZh}
@@ -747,13 +458,12 @@ export const HDCampusViewport: React.FC<Props> = ({
           );
         })}
 
-        {/* Click-to-Move Target Ring */}
         {targetMarker && (
           <div
             style={{
               position: 'absolute',
-              left: `${((targetMarker.x + 0.5) / GRID_COLS) * 100}%`,
-              top: `${((targetMarker.y + 0.65) / GRID_ROWS) * 100}%`,
+              left: pctX(targetMarker.x),
+              top: pctY(targetMarker.y),
               transform: 'translate(-50%, -50%)',
               width: 24,
               height: 12,
@@ -766,192 +476,108 @@ export const HDCampusViewport: React.FC<Props> = ({
           />
         )}
 
-        {/* Staffroom Colleagues (percentage height = 17.5% of room height, matching desk chairs) */}
-        {room === 'STAFFROOM' && (
-          <>
-            <div
-              style={{
-                position: 'absolute',
-                left: '27%',
-                top: '34%',
-                height: '17.5%',
-                transform: 'translate(-50%, -50%)',
-                zIndex: 12,
-                display: 'flex',
-                flexDirection: 'column',
-                alignItems: 'center',
-              }}
-            >
-              <img
-                src="./assets/sprites/staff_female_1_front.png"
-                alt="陳老師"
-                draggable={false}
-                style={{ height: '100%', width: 'auto', display: 'block' }}
-              />
-              <span style={tagPillStyle}>陳老師</span>
-            </div>
-            <div
-              style={{
-                position: 'absolute',
-                left: '72%',
-                top: '34%',
-                height: '17.5%',
-                transform: 'translate(-50%, -50%)',
-                zIndex: 12,
-                display: 'flex',
-                flexDirection: 'column',
-                alignItems: 'center',
-              }}
-            >
-              <img
-                src="./assets/sprites/staff_male_1_front.png"
-                alt="張科主任"
-                draggable={false}
-                style={{ height: '100%', width: 'auto', display: 'block' }}
-              />
-              <span style={tagPillStyle}>張科主任</span>
-            </div>
-          </>
-        )}
+        {/* Room NPCs (staffroom colleagues, principal's office) */}
+        {def.npcs.map((npc) => (
+          <div
+            key={npc.id}
+            style={{
+              position: 'absolute',
+              left: pctX(npc.at.x),
+              top: pctY(npc.at.y),
+              height: '19%',
+              transform: 'translate(-50%, -88%)',
+              zIndex: 10 + Math.round(npc.at.y * 2),
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              pointerEvents: 'none',
+            }}
+          >
+            <img
+              src={npc.sprite}
+              alt={npc.nameZh}
+              draggable={false}
+              style={{ height: '100%', width: 'auto', display: 'block' }}
+            />
+            <span style={tagPillStyle}>{npc.nameZh}</span>
+          </div>
+        ))}
 
-        {/* Principal & Vice Principal at their 2 executive desks */}
-        {room === 'PRINCIPAL_OFFICE' && (
-          <>
+        {/* Classroom students, seated at the art's desks, facing the bottom */}
+        {seatedStudents.map(({ stu, at }) => {
+          const inc = isMyAssignedClass
+            ? incidents.find((i) => !i.resolved && i.studentId === stu.id)
+            : undefined;
+          const spriteSrc =
+            stu.gender === 'MALE'
+              ? './assets/sprites/student_male_front_1.png'
+              : './assets/sprites/student_female_front_1.png';
+          return (
             <div
+              key={stu.id}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (!inc) return;
+                const approach = { x: at.x, y: at.y + 1.15 };
+                walkTo(approach, () => onSelectIncident(inc));
+              }}
               style={{
                 position: 'absolute',
-                left: '30%',
-                top: '38%',
-                height: '18%',
-                transform: 'translate(-50%, -50%)',
-                zIndex: 12,
+                left: pctX(at.x),
+                // Chair is on the far side of the desk; sprite feet at desk edge.
+                top: pctY(at.y + 0.08),
+                height: isSampleClassroom ? '13%' : '17%',
+                transform: 'translate(-50%, -78%)',
+                zIndex: 10 + Math.round(at.y * 2),
                 display: 'flex',
                 flexDirection: 'column',
                 alignItems: 'center',
+                cursor: inc ? 'pointer' : 'default',
               }}
             >
-              <img
-                src="./assets/sprites/staff_male_2_front.png"
-                alt="校長"
-                draggable={false}
-                style={{ height: '100%', width: 'auto', display: 'block' }}
-              />
-              <span style={tagPillStyle}>校長</span>
-            </div>
-            <div
-              style={{
-                position: 'absolute',
-                left: '68%',
-                top: '48%',
-                height: '18.5%',
-                transform: 'translate(-50%, -50%)',
-                zIndex: 12,
-                display: 'flex',
-                flexDirection: 'column',
-                alignItems: 'center',
-              }}
-            >
-              <img
-                src="./assets/sprites/staff_male_1_front.png"
-                alt="周副校長"
-                draggable={false}
-                style={{ height: '100%', width: 'auto', display: 'block' }}
-              />
-              <span style={tagPillStyle}>周副校長</span>
-            </div>
-          </>
-        )}
-
-        {/* Classroom Students (15.5%–18.5% height matching the wooden student desks & chairs!) */}
-        {room.startsWith('CLASS_') &&
-          displayStudents.map((stu) => {
-            const leftPct = ((2.1 + stu.seatCol * 1.82) / GRID_COLS) * 100;
-            const topPct = ((3.7 + stu.seatRow * 1.85) / GRID_ROWS) * 100;
-            const rowHeightPct = (15.5 + stu.seatRow * 1.5).toFixed(1);
-            const inc = isMyAssignedClass
-              ? incidents.find((i) => !i.resolved && i.studentId === stu.id)
-              : undefined;
-            const spriteSrc =
-              stu.gender === 'MALE'
-                ? './assets/sprites/student_male_front_1.png'
-                : './assets/sprites/student_female_front_1.png';
-
-            return (
-              <div
-                key={stu.id}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  const dest: GridNode = {
-                    x: Math.min(GRID_COLS - 1, 2 + stu.seatCol * 2),
-                    y: Math.min(GRID_ROWS - 1, 3 + stu.seatRow * 2),
-                  };
-                  if (Math.hypot(playerPos.x - dest.x, playerPos.y - dest.y) <= 2.2 && inc) {
-                    onSelectIncident(inc);
-                    return;
-                  }
-                  const path = findGridPath(playerPos, dest, blockedTiles);
-                  setTargetMarker(dest);
-                  setAutoPath(path);
-                  if (inc) {
-                    setPendingAction(() => () => onSelectIncident(inc));
-                  }
-                }}
-                style={{
-                  position: 'absolute',
-                  left: `${leftPct}%`,
-                  top: `${topPct}%`,
-                  height: `${rowHeightPct}%`,
-                  transform: 'translate(-50%, -50%)',
-                  zIndex: 10 + stu.seatRow * 3,
-                  display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'center',
-                  cursor: 'pointer',
-                }}
-              >
-                {inc && (
-                  <div
-                    style={{
-                      background: '#fef9c3',
-                      color: '#92400e',
-                      border: '2px solid #1e293b',
-                      borderRadius: 4,
-                      padding: '0px 7px',
-                      fontWeight: 900,
-                      fontSize: 13,
-                      marginBottom: 1,
-                      boxShadow: '0 2px 5px rgba(0,0,0,0.45)',
-                    }}
-                  >
-                    !
-                  </div>
-                )}
-                <img
-                  src={spriteSrc}
-                  alt={stu.nameZh}
-                  draggable={false}
+              {inc && (
+                <div
                   style={{
-                    height: '100%',
-                    width: 'auto',
-                    display: 'block',
-                    filter: 'drop-shadow(0 2px 3px rgba(0,0,0,0.5))',
+                    background: '#fef9c3',
+                    color: '#92400e',
+                    border: '2px solid #1e293b',
+                    borderRadius: 4,
+                    padding: '0px 7px',
+                    fontWeight: 900,
+                    fontSize: 13,
+                    marginBottom: 1,
+                    boxShadow: '0 2px 5px rgba(0,0,0,0.45)',
                   }}
-                />
-                <span style={tagPillStyle}>{stu.nameZh}</span>
-              </div>
-            );
-          })}
+                >
+                  !
+                </div>
+              )}
+              <img
+                src={spriteSrc}
+                alt={stu.nameZh}
+                draggable={false}
+                style={{
+                  height: '100%',
+                  width: 'auto',
+                  display: 'block',
+                  filter: 'drop-shadow(0 2px 3px rgba(0,0,0,0.5))',
+                }}
+              />
+              {isMyAssignedClass && <span style={tagPillStyle}>{stu.nameZh}</span>}
+            </div>
+          );
+        })}
 
-        {/* Player Character Sprite (percentage-scaled to match desks & doorways!) */}
+        {/* Player sprite, feet anchored to the tile position */}
         <div
           style={{
             position: 'absolute',
-            left: `${((playerPos.x + 0.5) / GRID_COLS) * 100}%`,
-            top: `${((playerPos.y + 0.45) / GRID_ROWS) * 100}%`,
+            left: pctX(playerPos.x),
+            top: pctY(playerPos.y),
             height: `${playerHeightPct}%`,
-            transform: 'translate(-50%, -50%)',
-            transition: 'left 0.14s linear, top 0.14s linear',
-            zIndex: 11 + playerPos.y * 2,
+            transform: 'translate(-50%, -88%)',
+            transition: `left ${STEP_MS}ms linear, top ${STEP_MS}ms linear`,
+            zIndex: 12 + Math.round(playerPos.y * 2),
             pointerEvents: 'none',
             display: 'flex',
             flexDirection: 'column',
@@ -981,7 +607,7 @@ export const HDCampusViewport: React.FC<Props> = ({
               height: '100%',
               width: 'auto',
               display: 'block',
-              transform: `${flipPlayerHorizontal ? 'scaleX(-1)' : 'scaleX(1)'} ${
+              transform: `${facing === 'LEFT' ? 'scaleX(-1)' : 'scaleX(1)'} ${
                 playerPosture === 'EXHAUSTED' ? 'translateY(2px)' : ''
               }`,
               filter: 'drop-shadow(0 3px 4px rgba(0,0,0,0.6))',
@@ -989,7 +615,7 @@ export const HDCampusViewport: React.FC<Props> = ({
           />
         </div>
 
-        {/* Bottom-Left Virtual Keypad */}
+        {/* Bottom-left virtual keypad */}
         <div
           onClick={(e) => e.stopPropagation()}
           style={{

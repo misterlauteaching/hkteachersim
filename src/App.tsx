@@ -20,6 +20,7 @@ import { defaultSaveAdapter } from './save/saveAdapter';
 import { ClassroomIncident, GameState, PlayerGender, PolicyStance, RoomId } from './types/game';
 import { DeskHubModal } from './ui/DeskHubModal';
 import { HDCampusViewport } from './world/HDCampusViewport';
+import { SpawnPoint, defaultSpawnFor } from './world/rooms';
 
 const DAY_NAMES = ['', '星期一', '星期二', '星期三', '星期四', '星期五'];
 
@@ -28,6 +29,7 @@ export default function App() {
   const [bannerMsg, setBannerMsg] = useState<string | null>(null);
   const [selectedStance, setSelectedStance] = useState<PolicyStance>('BALANCED');
   const [deskModalOpen, setDeskModalOpen] = useState<boolean>(false);
+  const [spawn, setSpawn] = useState<(SpawnPoint & { nonce: number }) | null>(null);
 
   useEffect(() => {
     defaultSaveAdapter.load().then((saved) => {
@@ -59,6 +61,36 @@ export default function App() {
   const currentSlot = state.daySchedule.find(
     (s) => state.clockMinutes >= s.startMin && state.clockMinutes < s.endMin
   );
+  const nextSlot = state.daySchedule.find((s) => s.startMin > state.clockMinutes);
+  const navSlot = currentSlot ?? nextSlot;
+
+  const handleEnterRoom = (rid: RoomId, sp: SpawnPoint, costMinutes: number) => {
+    setDeskModalOpen(false);
+    setSpawn({ ...sp, nonce: Date.now() });
+    commitState(enterRoom(state, rid, costMinutes));
+  };
+
+  // Timetable navigation help (originally approved): walks you to the
+  // lesson room and charges the time. Not a free teleport.
+  const handleNavigateToLesson = () => {
+    if (!navSlot || navSlot.targetRoom === state.currentRoom) return;
+    const floorOf = (r: RoomId) =>
+      r === 'STAFFROOM' || r === 'CORRIDOR_2F' || r.startsWith('CLASS_3') || r.startsWith('CLASS_4')
+        ? 2
+        : r === 'CORRIDOR_3F' || r.startsWith('CLASS_5') || r.startsWith('CLASS_6')
+        ? 3
+        : r === 'GROUND_FLOOR'
+        ? 0
+        : 1;
+    const floors = Math.abs(floorOf(navSlot.targetRoom) - floorOf(state.currentRoom));
+    const cost = 3 + floors * 3;
+    handleEnterRoom(
+      navSlot.targetRoom,
+      defaultSpawnFor(navSlot.targetRoom, state.pastorClass, state.teachClass),
+      cost
+    );
+    setBannerMsg(`行去${navSlot.labelZh}，用咗約 ${cost} 分鐘。`);
+  };
 
   const handleOpenIncident = (inc: ClassroomIncident) => {
     commitState({
@@ -196,7 +228,7 @@ export default function App() {
       )}
 
       {/* Main Responsive Layout */}
-      <div style={{ flex: 1, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 340px', gap: 12, padding: 12, overflow: 'hidden' }}>
+      <div className="app-grid" style={{ flex: 1, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 340px', gap: 12, padding: 12, overflow: 'hidden' }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10, overflowY: 'auto' }}>
           {state.mode === 'WEEK_PLANNING' && (
             <div style={{ background: '#1e293b', borderRadius: 12, padding: 18, border: '1px solid #334155' }}>
@@ -300,10 +332,24 @@ export default function App() {
                 incidents={state.activeIncidents}
                 playerPosture={energyCue.posture}
                 dangerVignette={stressCue.dangerVignette}
-                onEnterRoom={(rid) => {
-                  setDeskModalOpen(false);
-                  commitState(enterRoom(state, rid));
-                }}
+                spawn={spawn}
+                inputLocked={deskModalOpen || state.activeScene !== null}
+                nextLessonLabel={
+                  navSlot && navSlot.targetRoom !== state.currentRoom
+                    ? `下一站：${navSlot.labelZh}`
+                    : null
+                }
+                onEnterRoom={handleEnterRoom}
+                onMoveTiles={(tiles) =>
+                  setState((prev) =>
+                    prev.mode === 'SCHOOL_DAY' && !prev.curfewTriggered
+                      ? {
+                          ...prev,
+                          clockMinutes: Math.min(1140, prev.clockMinutes + tiles * 0.2),
+                        }
+                      : prev
+                  )
+                }
                 onSelectIncident={handleOpenIncident}
                 onOpenDeskTasks={() => setDeskModalOpen(true)}
                 onQuickSnackOrCoffee={(kind) => {
@@ -313,42 +359,28 @@ export default function App() {
                 onShowToast={(msg) => setBannerMsg(msg)}
               />
 
-              {/* Floor Quick-Jump Bar */}
-              <div style={{ background: '#1e293b', borderRadius: 10, padding: 10, border: '1px solid #334155', display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                <span style={{ fontSize: 11, color: '#94a3b8' }}>樓層導航：</span>
-                {(
-                  [
-                    ['STAFFROOM', '2/F 教員室'],
-                    ['CORRIDOR_2F', '2/F 走廊'],
-                    ['CORRIDOR_1F', '1/F 三岔走廊'],
-                    ['SCHOOL_OFFICE', '1/F 校務處'],
-                    ['PRINCIPAL_OFFICE', '1/F 校長及副校長室'],
-                    ['CORRIDOR_3F', '3/F 走廊'],
-                    ['GROUND_FLOOR', 'G/F 飯堂/操場'],
-                    [`CLASS_${state.pastorClass}` as RoomId, `${state.pastorClass} 課室`],
-                    [`CLASS_${state.teachClass}` as RoomId, `${state.teachClass} 課室`],
-                  ] as [RoomId, string][]
-                ).map(([rid, label]) => (
+              {/* Timetable navigation help: charged auto-walk, no free teleport */}
+              <div style={{ background: '#1e293b', borderRadius: 10, padding: 10, border: '1px solid #334155', display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                <span style={{ fontSize: 11, color: '#94a3b8' }}>
+                  行路要時間：用 WASD／方向鍵／點擊地面行去門口，行近先會出現門牌提示。
+                </span>
+                {navSlot && navSlot.targetRoom !== state.currentRoom && (
                   <button
-                    key={rid}
-                    onClick={() => {
-                      setDeskModalOpen(false);
-                      commitState(enterRoom(state, rid));
-                    }}
+                    onClick={handleNavigateToLesson}
                     style={{
-                      background: state.currentRoom === rid ? '#0d9488' : '#334155',
+                      background: '#0d9488',
                       color: '#fff',
                       border: 'none',
                       borderRadius: 6,
-                      padding: '5px 9px',
+                      padding: '6px 11px',
+                      fontWeight: 700,
                       fontSize: 11,
                       cursor: 'pointer',
                     }}
                   >
-                    {label}
+                    前往：{navSlot.labelZh}（行過去，要時間）
                   </button>
-                ))}
-
+                )}
                 {state.clockMinutes >= 930 && (
                   <button
                     onClick={() => {

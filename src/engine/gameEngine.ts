@@ -199,7 +199,7 @@ export function spawnClassroomIncidents(
   });
 }
 
-export function enterRoom(state: GameState, targetRoom: RoomId): GameState {
+export function enterRoom(state: GameState, targetRoom: RoomId, costMinutes = 2): GameState {
   if (state.curfewTriggered && targetRoom !== 'GROUND_FLOOR') {
     return {
       ...state,
@@ -215,7 +215,7 @@ export function enterRoom(state: GameState, targetRoom: RoomId): GameState {
   let next: GameState = {
     ...state,
     currentRoom: targetRoom,
-    clockMinutes: Math.min(1140, state.clockMinutes + 2),
+    clockMinutes: Math.min(1140, state.clockMinutes + costMinutes),
   };
 
   if (targetRoom.startsWith('CLASS_')) {
